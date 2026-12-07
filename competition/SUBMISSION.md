@@ -1,45 +1,39 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: `opt-inkling`
+- Model: `thinkingmachines/Inkling-2-Mini`
+- Category: `sft-step-time`
+- Reference row: `inkling2-mini-sft-lora-1gpu`
+- Best-use tracks: none selected in this draft
+- Team lead: @dshah3
+- Branch of the public fork: pending selection
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+On RTX Blackwell, Halo uses a device-side schedule for the experts' grouped matrix multiplies. It keeps the frozen expert weights packed and uses the matching low-precision operations where supported. CUDA graphs reduce CPU launch overhead in checkpointed layer calls, and fused residual, attention, and loss kernels reduce intermediate copies and allocations. The larger attention path adds learned relative-position bias inside the score tile and preserves the document boundaries of packed rows.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Pending the complete paired sweep on the frozen submission tree.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1 --root /tmp/inkling-reference
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Use one RTX PRO 6000 with the public Halo Blackwell 1.3.0 image. Cold launch time is pending verification.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+The reference workload uses Thinking Machines' Inkling 2 Mini checkpoint and the UltraChat supervised dataset. The implementation uses Triton, PyTorch CUDA graphs, the FlashAttention-2 algorithm, Four Over Six block scaling where declared by the model release, and Liger's fused linear cross-entropy.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+This entry targets single-GPU LoRA training on RTX Blackwell. The final result will include the measured fit limits and any slower points.
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @dshah3, 2026-12-05
