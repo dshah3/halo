@@ -31,7 +31,7 @@ track: "opt-inkling"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Faster single-GPU LoRA training for Inkling 2 Mini"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: "Single-GPU Inkling 2 Mini LoRA SFT on RTX Blackwell with packed expert kernels, CUDA graph replay, and fused attention and loss."

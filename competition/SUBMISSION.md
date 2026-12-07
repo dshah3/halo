@@ -30,6 +30,10 @@ Use one RTX PRO 6000 with the public Halo Blackwell 1.3.0 image. Cold launch tim
 
 The reference workload uses Thinking Machines' Inkling 2 Mini checkpoint and the UltraChat supervised dataset. The implementation uses Triton, PyTorch CUDA graphs, the FlashAttention-2 algorithm, Four Over Six block scaling where declared by the model release, and Liger's fused linear cross-entropy.
 
+## Platforms used
+
+Modal hosts the single-GPU RTX PRO 6000 jobs for benchmarking and correctness checks. The GPU time and cost for the final comparison and clean reproduction are pending.
+
 ## Limits
 
 This entry targets single-GPU LoRA training on RTX Blackwell. The final result will include the measured fit limits and any slower points.
