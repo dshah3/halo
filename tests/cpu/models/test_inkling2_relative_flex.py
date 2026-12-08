@@ -13,6 +13,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
+from halo import env as kernel_env
 from halo.model_loading.parallel import whole_model
 from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention import selection
@@ -146,20 +147,18 @@ def test_the_block_mask_is_the_dense_mask_of_the_documents_window_and_padding(ca
         return reference[b, q_idx, kv_idx]
 
     expected = create_block_mask(reference_mod, B=batch, H=None, Q_LEN=_MASK_LENGTH, KV_LEN=_MASK_LENGTH, device="cpu")
-    block_masks = kernel._row_block_masks(position_ids, padding_mask, window, batch, _MASK_LENGTH)
-    assert len(block_masks) == batch
-    for row, block_mask in enumerate(block_masks):
-        per_score = create_mask(block_mask.mask_mod, 1, 1, _MASK_LENGTH, _MASK_LENGTH, device="cpu")
-        assert torch.equal(per_score[0, 0], reference[row])
-        assert torch.equal(block_mask.to_dense()[0], expected.to_dense()[row])
-        assert torch.equal(block_mask.kv_num_blocks[0], expected.kv_num_blocks[row])
-        assert torch.equal(block_mask.full_kv_num_blocks[0], expected.full_kv_num_blocks[row])
+    block_mask = kernel._block_mask(position_ids, padding_mask, window, batch, _MASK_LENGTH)
+    per_score = create_mask(block_mask.mask_mod, batch, 1, _MASK_LENGTH, _MASK_LENGTH, device="cpu")
+    assert torch.equal(per_score[:, 0], reference)
+    assert torch.equal(block_mask.to_dense(), expected.to_dense())
+    assert torch.equal(block_mask.kv_num_blocks, expected.kv_num_blocks)
+    assert torch.equal(block_mask.full_kv_num_blocks, expected.full_kv_num_blocks)
     assert expected.full_kv_num_blocks.sum() > 0, "premise: the case has full blocks"
 
 
 def test_a_row_shorter_than_two_tiles_pads_with_tokens_that_reach_themselves_alone():
     length, padded = 40, kernel._MIN_ROW_LENGTH
-    (block_mask,) = kernel._row_block_masks(_packed_positions((25, 15)), None, 10, 1, length)
+    block_mask = kernel._block_mask(_packed_positions((25, 15)), None, 10, 1, length)
     per_score = create_mask(block_mask.mask_mod, 1, 1, padded, padded, device="cpu")[0, 0]
     reference = _dense_reference(_packed_positions((25, 15)), None, 10, 1, length)[0]
     assert torch.equal(per_score[:length, :length], reference)
@@ -169,9 +168,9 @@ def test_a_row_shorter_than_two_tiles_pads_with_tokens_that_reach_themselves_alo
 
 def test_one_forward_builds_each_block_mask_once():
     position_ids = _packed_positions()
-    first = kernel._row_block_masks(position_ids, None, 16, 1, sum(DOCUMENTS))
-    assert kernel._row_block_masks(position_ids, None, 16, 1, sum(DOCUMENTS)) is first
-    assert kernel._row_block_masks(position_ids, None, None, 1, sum(DOCUMENTS)) is not first
+    first = kernel._block_mask(position_ids, None, 16, 1, sum(DOCUMENTS))
+    assert kernel._block_mask(position_ids, None, 16, 1, sum(DOCUMENTS)) is first
+    assert kernel._block_mask(position_ids, None, None, 1, sum(DOCUMENTS)) is not first
 
 
 def test_a_padded_batch_matches_eager():
@@ -183,7 +182,7 @@ def test_a_padded_batch_matches_eager():
     calls: list = []
     with kernel_on_cpu(calls):
         flex = _logits(model, INKLING2_RELATIVE_FLEX, input_ids, attention_mask=attention_mask)
-    assert len(calls) == 2 * model.config.num_hidden_layers, "one call per row and layer"
+    assert len(calls) == model.config.num_hidden_layers, "one call per layer for the whole batch"
     real = attention_mask.bool()
     assert _gap(flex[real], eager[real]) < TOLERANCE
 
@@ -316,8 +315,8 @@ def test_generation_decodes_on_the_eager_attention():
         flex = generate(INKLING2_RELATIVE_FLEX)
     assert flex.shape == (2, 30 + new_tokens)
     assert torch.equal(flex, eager)
-    prefill = [(kernel._MIN_ROW_LENGTH,) * 2] * (2 * model.config.num_hidden_layers)
-    assert calls == prefill, "the prefill alone runs the compiled kernel, each row padded past one tile"
+    prefill = [(kernel._MIN_ROW_LENGTH,) * 2] * model.config.num_hidden_layers
+    assert calls == prefill, "the prefill alone runs the compiled kernel, the batch padded past one tile"
 
 
 def _train_only_output_projections(model) -> None:
@@ -347,8 +346,8 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
     with kernel_on_cpu(calls):
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
         # Sliding and full layers share the tiny config's heads and relative extent: one signature, training and
-        # forward-only.
-        assert len(calls) == 2
+        # forward-only, for one row and for several.
+        assert len(calls) == 4
         with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
             for row in rows:
                 for train in (True, False):
@@ -357,7 +356,7 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
                         logits = model(**row, use_cache=False).logits
                     if train:
                         logits.float().square().mean().backward()
-                    assert len(calls) == row["input_ids"].shape[0] * _layer_calls(model)
+                    assert len(calls) == _layer_calls(model)
 
 
 def test_the_warmup_skips_a_model_on_another_attention():
@@ -427,6 +426,38 @@ def test_a_pin_the_kernel_replaces_is_named_in_a_warning(monkeypatch, caplog):
         _resolve(monkeypatch, None, cuda=True)
         _resolve(monkeypatch, "eager", cuda=True)
         assert "ignoring attn_implementation" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("min_tokens", "length", "fits", "expected"),
+    [
+        (None, kernel_env.DEFAULT_RELATIVE_ATTENTION_MIN_TOKENS, True, True),
+        (None, kernel_env.DEFAULT_RELATIVE_ATTENTION_MIN_TOKENS - 1, True, False),
+        ("1000", 1000, True, True),
+        ("1000", 999, True, False),
+        ("0", 1, True, True),
+        ("0", 1 << 14, False, False),
+        ("-5", kernel_env.DEFAULT_RELATIVE_ATTENTION_MIN_TOKENS, True, True),
+    ],
+)
+def test_rows_of_the_minimum_length_and_longer_run_the_triton_kernel_where_it_fits(
+    monkeypatch, min_tokens, length, fits, expected
+):
+    if min_tokens is None:
+        monkeypatch.delenv("HALO_RELATIVE_ATTENTION_MIN_TOKENS", raising=False)
+    else:
+        monkeypatch.setenv("HALO_RELATIVE_ATTENTION_MIN_TOKENS", min_tokens)
+    monkeypatch.setattr(kernel, "_relative_attention_kernel_fits", lambda query: fits)
+    query = torch.empty(1, 2, length, 0)
+    assert kernel._uses_relative_attention_kernel(query) is expected
+    for route in (True, False):
+        with kernel._route(route):
+            assert kernel._uses_relative_attention_kernel(query) is (fits and route)
+    assert kernel._uses_relative_attention_kernel(query) is expected
+
+
+def test_the_triton_kernel_runs_only_on_16_bit_cuda_heads():
+    assert not kernel._relative_attention_kernel_fits(torch.empty(1, 2, 8, 128, dtype=torch.bfloat16))
 
 
 if __name__ == "__main__":

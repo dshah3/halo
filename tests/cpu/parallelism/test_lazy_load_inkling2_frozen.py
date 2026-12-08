@@ -20,11 +20,13 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2Loo
 import halo.model_loading.parallel.ep as ep_lazy_loader
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.muse_spark import EPMuseSparkMoELayer
+from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.lowp.frozen_bank import build_frozen_banks
 from halo.model_loading.lazy_safetensors import materialization
 from halo.model_loading.parallel import frozen_experts, lazy_plan
+from halo.model_loading.parallel.eager_frozen_banks import load_eager_frozen_banks
 from halo.model_loading.parallel.ep import load_ep_model_lazy
-from halo.model_loading.parallel.frozen_experts import apply_frozen_bank_slots
+from halo.model_loading.parallel.frozen_experts import apply_frozen_bank_slots, is_dequantized_packed_release
 from halo.model_loading.parallel.lazy_plan import LAZY_QUANTIZED, lazy_load_blocker
 from halo.models.moe.family_specs import INKLING2, MUSE_SPARK
 from tests.common.inkling2 import (
@@ -311,3 +313,23 @@ def test_minis_message_queries_load_merged(release):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_an_eager_load_keeps_the_banks_the_lazy_load_reads(release):
+    """A release ``from_pretrained`` dequantizes (Inkling-2-Mini's): swapping its bf16 experts for frozen banks leaves
+    every buffer the lazy frozen load gives, and every other tensor as ``from_pretrained`` loaded it."""
+    if not is_dequantized_packed_release(AutoConfig.from_pretrained(release.path)):
+        pytest.skip("from_pretrained refuses this release's packed experts")
+    eager = release.family.model_class.from_pretrained(release.path, dtype=torch.bfloat16)
+    before = {key: value.detach().clone() for key, value in eager.state_dict().items()}
+
+    load_eager_frozen_banks(eager, release.path, ParallelismConfig())
+
+    lazy = _lazy(release, ep_size=1)
+    banks = {name: buffer for name, buffer in eager.named_buffers() if ".mlp.experts." in name}
+    expected = {name: buffer for name, buffer in lazy.named_buffers() if ".mlp.experts." in name}
+    assert banks and banks.keys() == expected.keys()
+    assert not [name for name, buffer in banks.items() if not torch.equal(buffer.cpu(), expected[name].cpu())]
+    parameters = dict(eager.named_parameters())
+    assert parameters.keys() == dict(lazy.named_parameters()).keys()
+    assert not [name for name, param in parameters.items() if not torch.equal(param, before[name])]

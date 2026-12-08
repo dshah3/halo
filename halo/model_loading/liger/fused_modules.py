@@ -12,10 +12,12 @@ from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
+from halo.kernels.frozen_rms_norm import MAX_FROZEN_RMS_NORM_WIDTH, frozen_rms_norm
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -75,22 +77,53 @@ def _norm_epsilon(module: nn.Module) -> float:
     return eps
 
 
+def _uses_frozen_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor) -> bool:
+    return hidden_states.is_cuda and not weight.requires_grad and weight.shape[-1] <= MAX_FROZEN_RMS_NORM_WIDTH
+
+
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel. Gemma mode multiplies the weight inside it in
-    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
+    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype. Gemma mode
+    on an input wider than the weight hands back the input's dtype, or the weight's under ``native_rms_output``
+    ``"weight"``, there through :func:`frozen_rms_norm` for a frozen weight on CUDA."""
     weight = self.weight if getattr(self, "with_scale", True) else None
     shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
     if self.native_rms_casting_mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed
     if weight is not None and weight.dtype != hidden_states.dtype:
-        return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
+        if self.native_rms_output == "input":
+            out_dtype = hidden_states.dtype
+        elif _uses_frozen_rms_norm(hidden_states, weight):
+            return frozen_rms_norm(hidden_states, weight, eps)
+        else:
+            out_dtype = weight.dtype
+        return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).to(out_dtype)
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
 
 
-def _native_rms_norm_class(original: type, *, casting_mode: str) -> type:
+def _warm_frozen_rms_norms(model: nn.Module) -> None:
+    """Compiles :func:`frozen_rms_norm`, forward and backward, for each width and weight dtype of the norms on the
+    device that hand back their weight's dtype, on the fp32 input their layers feed them. Keyed on layout only: the
+    load precedes the adapter wrap that freezes the weights."""
+    layouts = {
+        (module.weight.device, module.weight.shape[-1], module.weight.dtype)
+        for module in model.modules()
+        if getattr(module, "native_rms_output", "input") == "weight"
+        and module.weight.is_cuda
+        and module.weight.dtype != torch.float32
+        and module.weight.shape[-1] <= MAX_FROZEN_RMS_NORM_WIDTH
+    }
+    for device, width, dtype in sorted(layouts, key=str):
+        x = torch.zeros(1, width, device=device, requires_grad=True)
+        out = frozen_rms_norm(x, torch.ones(width, device=device, dtype=dtype), 1e-6)
+        torch.autograd.grad(out, x, torch.ones_like(out))
+
+
+def _native_rms_norm_class(original: type, *, casting_mode: str, output: str = "input") -> type:
     class _NativeRMSNorm(original):
         native_rms_casting_mode = casting_mode
+        native_rms_output = output
         forward = native_rms_norm_forward
 
     return _rebrand(_NativeRMSNorm, original, "rms_norm")
@@ -120,7 +153,7 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
 
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
     if spec.rms_norm_kernel == "native":
-        return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
+        return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode, output=spec.rms_norm_output)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
 
 
@@ -191,6 +224,8 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
     patched: list[str] = []
 
     if flags.get("rms_norm") and (spec.rms_norm or spec.gated_rms_norm):
+        if spec.rms_norm_output == "weight":
+            register_kernel_warmup(_warm_frozen_rms_norms)
         for name in spec.rms_norm:
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "rms_norm":
@@ -232,11 +267,14 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
     """Apply the same roles to a built model, matched by class name. Every module binding survives
     ``torch.save``/``torch.load``; the fused-loss head's does not."""
     if flags.get("rms_norm"):
+        if spec.rms_norm_output == "weight":
+            register_kernel_warmup(_warm_frozen_rms_norms)
         for module in model.modules():
             name = type(module).__name__
             if name in spec.rms_norm:
                 if spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
+                    module.native_rms_output = spec.rms_norm_output
                     _bind_forward(module, native_rms_norm_forward)
                 else:
                     _configure_liger_rms_norm(

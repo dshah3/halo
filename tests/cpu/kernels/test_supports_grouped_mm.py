@@ -7,7 +7,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from halo.hardware import supports_grouped_mm
+from halo.hardware import supports_grouped_mm, supports_native_grouped_mm
 
 
 def _capability(monkeypatch, capability) -> None:
@@ -32,6 +32,14 @@ def test_no_cuda_reports_unsupported(monkeypatch):
 def test_capability_threshold_is_sm90(monkeypatch, capability, expected):
     _capability(monkeypatch, capability)
     assert supports_grouped_mm() is expected
+
+
+@pytest.mark.parametrize(
+    ("capability", "expected"), [((9, 0), True), ((10, 0), True), ((10, 3), True), ((12, 0), False), ((12, 1), False)]
+)
+def test_only_sm12x_lacks_a_native_grouped_kernel(monkeypatch, capability, expected):
+    _capability(monkeypatch, capability)
+    assert supports_native_grouped_mm() is expected
 
 
 def test_failed_capability_read_raises(monkeypatch):

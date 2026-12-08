@@ -63,6 +63,8 @@ class ParallelismConfig:
     max_concurrent_loading: int | None = None  # per node; None = half the node width capped at 4, 0 = all
     ep_lazy_loading: bool = True  # every EP path; TP-only MoE ignores it, PP always loads stage-lazily
     frozen_quantized_experts: bool = False  # the release's NVFP4/MXFP8 experts as a frozen base under LoRA
+    # Set by the entry script: the run trains PEFT adapters, which freeze every base weight.
+    peft_adapters: bool = False
     ep_buffer_backend: EPBufferBackend = "auto"  # "auto" == "elastic" (DeepEP V2); "legacy" = V1 CUDA-IPC
 
     # The rows one MoE forward carries per device and the max_length the dispatch-ceiling gate checks;
@@ -318,6 +320,23 @@ class ParallelismConfig:
     def has_ep_group(self) -> bool:
         """An expert-distribution group exists: EP, expert TP, or both."""
         return self.ep_group_size > 1
+
+    @property
+    def keeps_frozen_release_experts(self) -> bool:
+        """Whether a single-process load may hold a packed release's experts as frozen banks without
+        ``frozen_quantized_experts``: PEFT freezes them and no expert adapter trains over them, and nothing reads them
+        as parameters (a shard, a merged save, fp32 expert masters or the expert fake-quant)."""
+        return (
+            self.peft_adapters
+            and not self.frozen_quantized_experts
+            and self.data_parallel_size == 1
+            and not self.has_ep_group
+            and not (self.is_cp_mode or self.is_tp_mode or self.is_pp_mode)
+            and self.expert_lora is None
+            and not self.merge_expert_lora_on_save
+            and not self.ep_fp32_experts
+            and not (self.lowp.enabled and self.lowp.apply_moe_experts)
+        )
 
     @property
     def needs_ep_layers(self) -> bool:

@@ -1,9 +1,13 @@
 """``torch.nn.functional.grouped_mm`` with a backward that materializes the broadcast (zero-stride) grads SM100+
-rejects (``"Invalid strides/sizes, got [0, 0, 0]"``) and offsets cast to the int32 the kernel requires."""
+rejects (``"Invalid strides/sizes, got [0, 0, 0]"``) and offsets cast to the int32 the kernel requires. Where torch has
+no native grouped kernel (SM120/121), ragged bf16/fp16 calls run Halo's Triton grouped GEMM instead."""
 
 import torch
 import torch.nn.functional as F
 from torch.autograd import Function
+
+from halo.hardware import supports_native_grouped_mm
+from halo.kernels.grouped_mm_triton import TRITON_GROUPED_MM_DTYPES, triton_grouped_mm
 
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
@@ -11,6 +15,20 @@ GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # torch's bf16 grouped GEMM (GroupMM.cu, SM 9.x and 10.x) takes a small CUTLASS tile where the rows per group (for the
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
+
+
+def grouped_mm_kernel(mat_a, mat_b, offs):
+    """One grouped GEMM, no autograd: the Triton kernel for a ragged bf16/fp16 call on a GPU torch has no native
+    grouped kernel for (it would loop one ``mm`` per group there), else ``F.grouped_mm``."""
+    if (
+        offs is not None
+        and mat_a.is_cuda
+        and mat_a.dtype == mat_b.dtype
+        and mat_a.dtype in TRITON_GROUPED_MM_DTYPES
+        and not supports_native_grouped_mm(mat_a.device)
+    ):
+        return triton_grouped_mm(mat_a, mat_b, offs)
+    return F.grouped_mm(mat_a, mat_b, offs=offs)
 
 
 def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bool):
@@ -22,8 +40,8 @@ def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bo
             grad_output = torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
         else:
             grad_output = grad_output.contiguous()
-    grad_a = F.grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
-    grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs) if needs_b else None
+    grad_a = grouped_mm_kernel(grad_output, mat_b.transpose(-2, -1), offs) if needs_a else None
+    grad_b = grouped_mm_kernel(mat_a.transpose(-2, -1), grad_output, offs) if needs_b else None
     return grad_a, grad_b
 
 
@@ -36,7 +54,7 @@ class _GroupedMMFunction(Function):
         if offs is not None:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(mat_a, mat_b, offs)
-        return F.grouped_mm(mat_a, mat_b, offs=offs)
+        return grouped_mm_kernel(mat_a, mat_b, offs)
 
     @staticmethod
     def backward(ctx, grad_output):

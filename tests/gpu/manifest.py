@@ -568,6 +568,7 @@ MANIFEST: dict[str, TestSpec] = {
         ),
         timeout=900,
     ),
+    "kernels/test_triton_grouped_mm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_tree_sparse_attention.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "glm5"), timeout=900
     ),
@@ -612,6 +613,9 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_expert_gemm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_grouped_mm_empty_groups.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_liger_family_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
+    "kernels/test_liger_softcapped_head.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=600
+    ),
     "kernels/test_liger_routed_experts.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "qwen3"), timeout=600
     ),
@@ -653,11 +657,23 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "qwen3", "gptoss"), timeout=900
     ),
     "kernels/test_lowp_production.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_frozen_bank_mm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_nvfp4_mma.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_mxfp8_mma.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_frozen_bank_fused_dequant.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     # pytorch/pytorch#196678: forced cuDNN on an affected Hopper is the control, so the guard's check is not vacuous.
     "kernels/test_cudnn_sdpa_hopper_guard.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "models/test_inkling2_relative_flex.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
+    "models/test_lora_linear.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "models/test_checkpoint_graphs.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "models/test_checkpoint_kept_experts.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "models/test_checkpoint_skip_recompute.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "models/test_inkling2_block_residual.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "models/test_inkling2_message_gate.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "models/test_inkling2_attention_glue.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "models/test_inkling2_short_convolution.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "kernels/test_frozen_rms_norm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "models/test_inkling2_glue_model_loss.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_param_buffer_cuda.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stage_once.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stream_safety.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),

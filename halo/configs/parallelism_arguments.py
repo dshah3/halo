@@ -411,6 +411,7 @@ def parallelism_config_from_args(
     training_config=None,
     supports_init_from_scratch: bool = False,
     expert_lora: ExpertLoraSpec | None = None,
+    peft_adapters: bool = False,
     row_sources: tuple = (),
 ) -> ParallelismConfig:
     """The ``ParallelismConfig`` the parsed arguments describe. Refuses here, before any model loads, a CP/PP size
@@ -419,7 +420,8 @@ def parallelism_config_from_args(
     ``full_determinism`` on an EP group spanning NVLink domains. ``training_config`` also declares the token budget
     the DeepEP dispatch-ceiling gate judges, with ``row_sources`` the script's other objects that carry a row-length
     bound (the script arguments, the rollout config). ``expert_lora`` is passed here, not assigned onto the result:
-    only construction runs its PP and expert-TP refusals, and ``ep_config()`` caches the ``EPConfig``."""
+    only construction runs its PP and expert-TP refusals, and ``ep_config()`` caches the ``EPConfig``. ``peft_adapters``
+    marks a run that trains PEFT adapters over a frozen base."""
     if (env_str("HALO_DEEPGEMM_NATIVE") or "").strip():
         raise ValueError(
             "HALO_DEEPGEMM_NATIVE is set and nothing reads it: a run that relied on it would train on the simulated "
@@ -459,6 +461,7 @@ def parallelism_config_from_args(
         ep_fp32_router=dist_args.fp32_router,
         ep_fp32_experts=dist_args.fp32_experts,
         expert_lora=expert_lora,
+        peft_adapters=peft_adapters,
         lowp=lowp,
         ep_rows_per_device=rows_per_forward,
         ep_declared_max_length=row_length,

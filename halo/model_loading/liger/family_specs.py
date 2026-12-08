@@ -15,6 +15,9 @@ _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 _RmsNormKernel = Literal["liger", "native"]
 _RMS_NORM_KERNELS = get_args(_RmsNormKernel)
 
+_RmsNormOutput = Literal["input", "weight"]
+_RMS_NORM_OUTPUTS = get_args(_RmsNormOutput)
+
 
 @dataclass(frozen=True)
 class LigerFamilySpec:
@@ -34,6 +37,10 @@ class LigerFamilySpec:
     # "liger" swaps in LigerRMSNorm; "native" torch's fused `F.rms_norm` under the same mode (offset 0 only), which
     # also serves weightless norms and is several times cheaper to launch and run.
     rms_norm_kernel: _RmsNormKernel = "liger"
+    # The dtype a gemma-mode native norm hands back when its input is wider than its weight: "input" as upstream, or
+    # "weight", the run dtype, only where every caller casts the norm's output to it at once. The cast then happens in
+    # the norm's own store, and a frozen weight on CUDA runs `frozen_rms_norm`.
+    rms_norm_output: _RmsNormOutput = "input"
     # Gated norm classes: `norm(x) * weight * act(gate)` over the last dim, served by `fla`'s fused kernel
     # under the same `rms_norm` flag. A grouped gated norm is a different function and must not be listed.
     gated_rms_norm: tuple[str, ...] = ()
@@ -91,6 +98,18 @@ class LigerFamilySpec:
                 f"LigerFamilySpec for {self.model_types} sets rms_norm_kernel={self.rms_norm_kernel!r}; "
                 f"expected one of {_RMS_NORM_KERNELS}"
             )
+        if self.rms_norm_output not in _RMS_NORM_OUTPUTS:
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} sets rms_norm_output={self.rms_norm_output!r}; "
+                f"expected one of {_RMS_NORM_OUTPUTS}"
+            )
+        if self.rms_norm_output == "weight" and (
+            self.rms_norm_kernel != "native" or self.rms_norm_casting_mode != "gemma"
+        ):
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} sets rms_norm_output='weight', which only the native "
+                f"gemma-mode norm implements; set rms_norm_kernel='native' and rms_norm_casting_mode='gemma'"
+            )
         if self.rms_norm_kernel == "native" and self.rms_norm_offset:
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} pairs the native RMSNorm with offset "
@@ -117,8 +136,8 @@ class LigerFamilySpec:
 
 # A multimodal wrapper is listed only where its text tower can be nothing but the family named here; one
 # whose tower may be either of two siblings resolves through `text_config.model_type` instead. GLM-5 Next
-# and Step-3.7 define no `*ForCausalLM`, and both Inklings' heads truncate the vocabulary, so they keep the
-# unfused head.
+# and Step-3.7 define no `*ForCausalLM`, and Inkling's head divides by its μP multiplier, which the fused loss
+# would fold as a multiply by the reciprocal, so they keep the unfused head.
 LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     # Mistral 4, the text tower of `mistral3` checkpoints such as Mistral Small 4. Rotary is
     # interleaved (`rope_interleave`) YARN; the llama-4 log scale is applied to the queries after it.
@@ -284,23 +303,34 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         modeling_module="transformers.models.inkling.modeling_inkling",
         rms_norm=("InklingRMSNorm",),
     ),
-    # Inkling 2. The norm multiplies its weight in fp32 before the cast back, Gemma's mode; `Inkling2UnweightedRMSNorm`
+    # Inkling 2. The norm multiplies its weight in fp32 before the cast back, Gemma's mode, and every layer casts its
+    # fp32 output to the run dtype at once, so it stores at the weight's dtype; `Inkling2UnweightedRMSNorm`
     # carries no weight and multiplies in the input dtype. `Inkling2SoftcappedSwiGLU` softcaps the gate factor and up
-    # half, and positions enter as learned relative logits, so there is no rotary.
+    # half, and positions enter as learned relative logits, so there is no rotary. Both heads, the composite's too, cast
+    # to fp32 and softcap, which the fused loss runs in its kernel; FLCE by default, as the `[B*S, 200058]` fp32 plane and
+    # its softcapped copies bind memory from 8k tokens on.
     LigerFamilySpec(
         model_types=("inkling2_text", "inkling2"),
         modeling_module="transformers.models.inkling2.modeling_inkling2",
         rms_norm=("Inkling2RMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        rms_norm_output="weight",
+        causal_lm=("Inkling2ForCausalLM", "Inkling2ForConditionalGeneration"),
+        fp32_logits=True,
+        flce_default=True,
     ),
-    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm.
+    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm and heads.
     LigerFamilySpec(
         model_types=("inkling2_loop_text", "inkling2_loop"),
         modeling_module="transformers.models.inkling2_loop.modeling_inkling2_loop",
         rms_norm=("Inkling2LoopRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        rms_norm_output="weight",
+        causal_lm=("Inkling2LoopForCausalLM", "Inkling2LoopForConditionalGeneration"),
+        fp32_logits=True,
+        flce_default=True,
     ),
     # LFM-2, dense and MoE. The only families on the roster whose rotary is Liger's (full head_dim,
     # `rotate_half` over concatenated halves). Their MLPs project through `w1`/`w3`/`w2` with a

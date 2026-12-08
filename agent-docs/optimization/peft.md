@@ -314,6 +314,22 @@ the native expert adapters trainable again (`apply_expert_lora_trainability`) an
 an active adapter that trains holds, less the weights its variant keeps frozen, through PEFT's own `set_requires_grad`
 (`apply_cp_adapter_trainability`).
 
+## Adapter forward
+
+A plain LoRA `Linear` runs as one autograd node (`halo/models/lora_linear.py`, installed by `build_peft_model`). That
+applies when the layer has one active adapter with no variant or dropout, its base and both adapter linears are plain
+`nn.Linear` with a frozen base and no adapter bias, and the tensors are local (not DTensor), on CUDA, in one floating
+dtype, outside autocast, with no module hooks. The `B` GEMM adds the base output and applies the scale in its epilogue.
+In backward the two `B`-side GEMMs scale in theirs, and the LoRA input gradient accumulates into the base one. That
+saves two elementwise launches in each direction. Any other layer runs PEFT's own forward: QLoRA's 4-bit base, TP's
+DTensors, DoRA, dropout, or a hooked module.
+
+The base output is unchanged. At a power-of-two scale (`lora_alpha / r`, 2 at r16 and alpha 32) the adapter weight
+gradients are PEFT's bits. The output and input gradient round once where PEFT rounds twice, so they can move by one
+bf16 ulp. On Inkling-2-Mini LoRA SFT at 1024 tokens (RTX PRO 6000, 240 adapted linears per step), this and the
+multi-tensor AdamWBF16 launch together run the step 1.023 times faster. `tests/gpu/models/test_lora_linear.py` checks
+the result against PEFT's arithmetic and checks the fallback.
+
 ## Measured cost
 
 Both tables measured on the Blackwell image, Halo 1.1.0 or earlier.

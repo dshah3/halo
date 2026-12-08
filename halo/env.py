@@ -114,6 +114,16 @@ def env_positive_float(name: str, default: float) -> float:
     return value
 
 
+# Shortest row Inkling 2's Triton relative attention takes; ``halo/models/attention/inkling2_relative_flex.py`` says why.
+DEFAULT_RELATIVE_ATTENTION_MIN_TOKENS = 4096
+
+
+def relative_attention_min_tokens() -> int:
+    """Shortest row (tokens) that Inkling 2's attention runs on Halo's Triton relative attention kernel on a 99 KiB GPU;
+    shorter rows run FlexAttention. ``0`` routes every length to the kernel."""
+    return env_non_negative_int("HALO_RELATIVE_ATTENTION_MIN_TOKENS", DEFAULT_RELATIVE_ATTENTION_MIN_TOKENS)
+
+
 def nccl_timeout() -> timedelta:
     return timedelta(minutes=env_positive_int("DIST_NCCL_TIMEOUT_MINUTES", DEFAULT_NCCL_TIMEOUT_MINUTES))
 

@@ -23,6 +23,7 @@ _FUSED_GLU_ENABLED = env_flag("HALO_FUSED_GLU", True)
 _SILU = 0
 _GELU_TANH = 1
 _CLAMPED_SILU = 2  # alpha-scaled SiLU with the clamps of the GptOss/DeepSeek-V4/Step-3.7 family
+_SOFTCAPPED_SILU = 3  # Inkling 2: softcap(gate, alpha) * sigmoid(gate) * softcap(up, limit)
 
 # torch's tanh-GELU, 0.5*x*(1 + tanh(sqrt(2/pi)*(x + k*x^3))); ``tl.constexpr`` because a ``@triton.jit``
 # body reads only constexpr module globals.
@@ -87,6 +88,14 @@ def silu_then_clamp_mul_eager(gate: torch.Tensor, up: torch.Tensor, limit: float
     return torch.nn.functional.silu(gate).clamp(max=limit) * up.clamp(min=-limit, max=limit)
 
 
+def softcapped_silu_mul_eager(gate: torch.Tensor, up: torch.Tensor, gate_softcap: float, up_softcap: float):
+    """Inkling 2, in fp32 and rounded once to the input dtype."""
+    gate_fp32, up_fp32 = gate.float(), up.float()
+    capped_gate = torch.tanh(gate_fp32 / gate_softcap) * gate_softcap
+    capped_up = torch.tanh(up_fp32 / up_softcap) * up_softcap
+    return (capped_gate * torch.sigmoid(gate_fp32) * capped_up).to(gate.dtype)
+
+
 def _glu_launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
     """Keyed on the width alone, so the EP layer's small-token warmup compiles the binary a full dispatch runs. Tuned
     on the Gemma 4 and Qwen/GLM expert widths."""
@@ -111,6 +120,15 @@ def _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP
     glu = gate_a * s
     activated = tl.minimum(glu, limit) if CLAMP_ACTIVATED else glu
     return activated, up_g, gate_a, s, glu
+
+
+@triton.jit
+def _softcapped_glu_terms(gate, up, gate_cap, up_cap):
+    """The softcapped gate factor ``gate_cap * tanh(gate / gate_cap)``, the raw gate's sigmoid and the softcapped
+    ``up``, with the two tanh their derivatives reuse."""
+    gate_tanh = tanh(gate / gate_cap)
+    up_tanh = tanh(up / up_cap)
+    return gate_cap * gate_tanh, tl.sigmoid(gate), up_cap * up_tanh, gate_tanh, up_tanh
 
 
 # ``n_rows`` changes every step; specialized, each class of it (1, a multiple of 16, neither) would compile
@@ -146,6 +164,9 @@ def _glu_fwd_kernel(
         elif ACTIVATION == 1:
             activated, _ = _gelu_tanh_terms(gate)
             out = activated * up
+        elif ACTIVATION == 3:
+            capped_gate, s, capped_up, _, _ = _softcapped_glu_terms(gate, up, alpha, limit)
+            out = capped_gate * s * capped_up
         else:
             activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             out = activated * up_g
@@ -193,6 +214,10 @@ def _glu_bwd_kernel(
             activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
             dgate = dout * up * activation_grad
             dup = dout * activated
+        elif ACTIVATION == 3:
+            capped_gate, s, capped_up, gate_tanh, up_tanh = _softcapped_glu_terms(gate, up, alpha, limit)
+            dgate = dout * capped_up * s * ((1.0 - gate_tanh * gate_tanh) + capped_gate * (1.0 - s))
+            dup = dout * capped_gate * s * (1.0 - up_tanh * up_tanh)
         else:
             activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             dglu = s + gate_a * alpha * s * (1.0 - s)
@@ -331,8 +356,16 @@ class GluCombine:
     def gptoss(cls, alpha: float, limit: float) -> GluCombine:
         return cls(_CLAMPED_SILU, alpha=float(alpha), limit=float(limit), up_plus_one=True)
 
+    @classmethod
+    def softcapped_silu(cls, gate_softcap: float, up_softcap: float) -> GluCombine:
+        """Inkling 2's ``softcap(gate) * sigmoid(gate) * softcap(up)``, ``softcap(x, c) = c * tanh(x / c)``: the
+        sigmoid reads the raw gate."""
+        return cls(_SOFTCAPPED_SILU, alpha=float(gate_softcap), limit=float(up_softcap))
+
     @property
     def name(self) -> str:
+        if self.activation == _SOFTCAPPED_SILU:
+            return "softcapped_silu"
         if self.activation != _CLAMPED_SILU:
             return "silu" if self.activation == _SILU else "gelu_tanh"
         if self.up_plus_one:
@@ -354,6 +387,8 @@ class GluCombine:
             return silu_mul_eager(gate, up)
         if self.activation == _GELU_TANH:
             return gelu_tanh_mul_eager(gate, up)
+        if self.activation == _SOFTCAPPED_SILU:
+            return softcapped_silu_mul_eager(gate, up, self.alpha, self.limit)
         if self.up_plus_one:
             return gptoss_glu_eager(gate, up, self.alpha, self.limit)
         if self.clamp_activated:

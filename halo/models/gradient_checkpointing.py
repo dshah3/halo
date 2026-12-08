@@ -16,6 +16,8 @@ import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.models.checkpoint_graphs import run_graphed_checkpoint
+
 logger = logging.getLogger(__name__)
 
 _local = threading.local()
@@ -34,15 +36,46 @@ class RecomputeScope:
     slots, the recompute re-reads them positionally. Keyed by checkpoint frame, as a 1F1B pipeline schedule keeps
     several microbatches in flight and the non-reentrant checkpoint runs both passes with grad enabled."""
 
-    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled")
+    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled", "keeps_outputs")
 
-    def __init__(self):
+    # Recompute passes entered in this process: each is one checkpointed call's backward.
+    recomputes = 0
+
+    def __init__(self, keeps_outputs: bool = False):
         self._slots: dict[tuple[int, str], list[dict]] = {}
         self._cursors: dict[tuple[int, str], int] = {}
         self._pass = 0
         # Read before the checkpoint's internal no_grad, so this tells a training microbatch from a no_grad reference
         # or eval forward through the same checkpointed block.
         self.grad_enabled = torch.is_grad_enabled()
+        # Whether :func:`keep_or_replay` keeps frozen outputs for the recompute; its owner budgets the memory.
+        self.keeps_outputs = keeps_outputs
+
+    @classmethod
+    def replaying(cls, slots: dict[tuple[int, str], list[dict]]) -> RecomputeScope:
+        """A scope whose next entry is the recompute of a first pass that filled ``slots``, which stay intact."""
+        scope = cls(keeps_outputs=True)
+        scope._slots = {key: [dict(slot) for slot in entries] for key, entries in slots.items()}
+        scope._pass = 1
+        return scope
+
+    def kept_tensors(self) -> list[torch.Tensor]:
+        """The tensors :func:`keep_or_replay` kept in this scope's slots, in call order."""
+        return [
+            slot[_KEPT]
+            for entries in self._slots.values()
+            for slot in entries
+            if isinstance(slot.get(_KEPT), torch.Tensor)
+        ]
+
+    def move_kept(self, buffers: list[torch.Tensor]) -> None:
+        """Copy each kept tensor into its buffer, in call order; the slot then holds the buffer."""
+        slots = [
+            slot for entries in self._slots.values() for slot in entries if isinstance(slot.get(_KEPT), torch.Tensor)
+        ]
+        for slot, buffer in zip(slots, buffers, strict=True):
+            buffer.copy_(slot[_KEPT])
+            slot[_KEPT] = buffer
 
     @property
     def is_recompute(self) -> bool:
@@ -65,6 +98,8 @@ class RecomputeScope:
 
     def __enter__(self) -> RecomputeScope:
         self._pass += 1
+        if self._pass > 1:
+            RecomputeScope.recomputes += 1
         self._cursors.clear()
         _stack().append(self)
         return self
@@ -76,6 +111,45 @@ class RecomputeScope:
         if self.is_recompute:
             self._slots.clear()
         return False
+
+
+_KEPT = "kept_output"
+
+
+class _KeptOutput(torch.autograd.Function):
+    """A first pass's output standing in for its recompute: the forward is the kept tensor, the backward the op's input
+    gradient alone, as its other operands are frozen."""
+
+    @staticmethod
+    def forward(ctx, inputs: torch.Tensor, kept: torch.Tensor, input_grad: Callable):
+        ctx.input_grad, ctx.dtype = input_grad, inputs.dtype
+        return kept.view_as(kept)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        return ctx.input_grad(grad_output).to(ctx.dtype), None, None
+
+
+def keep_or_replay(
+    owner: object,
+    name: str,
+    inputs: torch.Tensor,
+    compute: Callable[[], torch.Tensor],
+    input_grad: Callable[[torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    """``compute()``, an op of ``inputs`` and frozen operands only. In a scope that keeps outputs the first pass keeps
+    the result and the recompute returns it instead of recomputing, with ``input_grad(grad_output)`` as the gradient to
+    ``inputs``; it must equal the op's own backward for the gradients to stay exact."""
+    scope = active_recompute_scope()
+    if scope is None or not scope.keeps_outputs:
+        return compute()
+    slot = scope.slot(owner, name)
+    if scope.is_recompute:
+        return _KeptOutput.apply(inputs, slot[_KEPT], input_grad)
+    slot[_KEPT] = output = compute()
+    return output
 
 
 def current_graph_task() -> int:
@@ -108,6 +182,8 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
     if getattr(inner, "_ep_scoped", False):
         return inner
 
+    reentrant = not _declares_non_reentrant(inner)
+
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
         scope = RecomputeScope()
@@ -116,7 +192,12 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
             with scope:
                 return function(*call_args, **call_kwargs)
 
-        return inner(in_scope, *args, **kwargs)
+        def checkpointed():
+            return inner(in_scope, *args, **kwargs)
+
+        if reentrant and not kwargs:
+            return run_graphed_checkpoint(function, args, RecomputeScope, checkpointed)
+        return checkpointed()
 
     scoped._ep_scoped = True
     return scoped

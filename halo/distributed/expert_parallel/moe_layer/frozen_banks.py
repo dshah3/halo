@@ -11,11 +11,20 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
-from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
+from halo.kernels.lowp.frozen_bank import (
+    MXFP8_INPUT_GRAD_SLOTS_ATTR,
+    QUANTIZED_ACTIVATION_SLOTS_ATTR,
+    FrozenExpertBank,
+    build_frozen_banks,
+    build_mxfp8_input_grad_weight,
+    frozen_bank_grouped_mm,
+    frozen_bank_input_grad,
+)
 from halo.models.moe.family_specs import MoEFamilySpec
 
-# This layer's buffers per frozen projection: packed data, block scales, NVFP4's global scale.
-_FROZEN_PARTS = ("_frozen_data", "_frozen_scales", "_frozen_global")
+# This layer's buffers per frozen projection: packed data, block scales, NVFP4's global scale, and the MXFP8
+# input-gradient copy's data and scales.
+_FROZEN_PARTS = ("_frozen_data", "_frozen_scales", "_frozen_global", "_frozen_grad_data", "_frozen_grad_scales")
 
 
 class EPFrozenBankMixin:
@@ -36,9 +45,15 @@ class EPFrozenBankMixin:
             experts, slots, self.expert_start, self.expert_end, already_sharded=weights_already_sharded
         )
         self._frozen_formats = {name: bank.quant_format for name, bank in banks.items()}
+        self._frozen_quantized_activations = frozenset(getattr(experts, QUANTIZED_ACTIVATION_SLOTS_ATTR, ()))
+        copied = frozenset(getattr(experts, MXFP8_INPUT_GRAD_SLOTS_ATTR, ()))
         for name, bank in banks.items():
+            # A marked projection takes its input gradient on FP8 tensor cores, from a copy laid out for it.
+            input_grad = build_mxfp8_input_grad_weight(bank) if name in copied else None
+            input_grad = input_grad or (None, None)
+            parts = (bank.data, bank.scales, bank.global_scale, *input_grad)
             # Not persistent: a bank reloads from the release, and no checkpoint of this layer may carry it.
-            for part, tensor in zip(_FROZEN_PARTS, (bank.data, bank.scales, bank.global_scale), strict=True):
+            for part, tensor in zip(_FROZEN_PARTS, parts, strict=True):
                 if tensor is not None:
                     self.register_buffer(f"{name}{part}", tensor, persistent=False)
 
@@ -48,8 +63,18 @@ class EPFrozenBankMixin:
 
     def build_frozen_bank(self, name: str) -> FrozenExpertBank:
         """The bank over this layer's current buffers, so a device move is seen."""
-        data, scales, global_scale = (getattr(self, f"{name}{part}", None) for part in _FROZEN_PARTS)
-        return FrozenExpertBank(self._frozen_formats[name], data, scales, global_scale)
+        data, scales, global_scale, grad_data, grad_scales = (
+            getattr(self, f"{name}{part}", None) for part in _FROZEN_PARTS
+        )
+        return FrozenExpertBank(
+            self._frozen_formats[name],
+            data,
+            scales,
+            global_scale,
+            name in self._frozen_quantized_activations,
+            grad_data,
+            grad_scales,
+        )
 
     def frozen_expert_banks(self) -> tuple[FrozenExpertBank, ...]:
         return tuple(self.build_frozen_bank(name) for name in getattr(self, "_frozen_formats", ()))
@@ -80,6 +105,16 @@ class EPFrozenBankMixin:
         if not self.has_frozen_banks:
             return super()._expert_base_proj(x, weight_attr, offs, out_dtype)
         return frozen_bank_grouped_mm(x.to(out_dtype), self.build_frozen_bank(weight_attr), offs=offs)
+
+    def _expert_base_frozen(self, weight_attr: str) -> bool:
+        return self.has_frozen_banks or super()._expert_base_frozen(weight_attr)
+
+    def _expert_base_input_grad(
+        self, grad: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
+    ) -> torch.Tensor:
+        if not self.has_frozen_banks:
+            return super()._expert_base_input_grad(grad, weight_attr, offs, out_dtype)
+        return frozen_bank_input_grad(grad, self.build_frozen_bank(weight_attr), offs=offs)
 
     def _expert_base_proj_single(self, idx: int, x: torch.Tensor, weight_attr: str) -> torch.Tensor:
         if not self.has_frozen_banks:

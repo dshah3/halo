@@ -161,6 +161,7 @@ def init_training_script(
         training_config=training_config,
         trainer_cls=trainer_cls,
         expert_lora=split_expert_lora_targets(model_config) if split_expert_lora else None,
+        peft_adapters=model_config.use_peft,
         supports_init_from_scratch=supports_init_from_scratch,
         row_sources=row_sources,
     )

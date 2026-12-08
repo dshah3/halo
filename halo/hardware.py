@@ -55,6 +55,13 @@ def supports_grouped_mm() -> bool:
     return (major * 10 + minor) >= 90
 
 
+def supports_native_grouped_mm(device: torch.device | int | None = None) -> bool:
+    """Whether torch's ``F.grouped_mm`` runs a native grouped kernel on this SM90+ device. torch 2.11 builds CUTLASS
+    ones for SM90 and SM100/103 only; on SM120/121 (RTX Blackwell) it loops one ``mm`` per group, so Halo's Triton
+    kernel takes those."""
+    return torch.cuda.get_device_capability(device)[0] != 12
+
+
 @dataclass(frozen=True)
 class GpuPeak:
     """One GPU's dense Tensor-Core peaks by precision and its name aliases; an alias matches when every token of it is

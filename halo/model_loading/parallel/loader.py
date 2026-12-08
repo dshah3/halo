@@ -25,6 +25,7 @@ from halo.model_loading.model_preparation import (
     resolve_text_only_config,
 )
 from halo.model_loading.parallel.cp import load_cp_model, load_ep_cp_model
+from halo.model_loading.parallel.eager_frozen_banks import load_eager_frozen_banks, uses_eager_frozen_banks
 from halo.model_loading.parallel.ep import load_ep_model
 from halo.model_loading.parallel.load_rules import (
     reject_ep_without_family,
@@ -164,6 +165,12 @@ def _load_undistributed_model(
     expert shard."""
     # Creating the groups must precede the node-serialized rank-local checkpoint replay.
     ep_config = pc.ep_config() if wraps_experts else None
+    # Read off the config before the load drops the release's quantization_config.
+    frozen_banks = (
+        wraps_experts
+        and source.random_init_seed is None
+        and uses_eager_frozen_banks(pc, from_pretrained_kwargs["config"], source.local_dir)
+    )
     # A checkpoint streams straight onto the GPU. A random init is drawn on CPU, then moved.
     placement = (
         {"place_on_device": True}
@@ -180,6 +187,8 @@ def _load_undistributed_model(
         **placement,
         **from_pretrained_kwargs,
     )
+    if frozen_banks:
+        load_eager_frozen_banks(model, source.local_dir, pc)
     if wraps_experts:
         model = apply_ep_layers(model, ep_config)
     mode = "Grouped GEMM EP layers (no EP distribution)" if wraps_experts else "standard DDP"

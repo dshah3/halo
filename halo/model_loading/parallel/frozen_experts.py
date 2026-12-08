@@ -5,7 +5,9 @@ keeping its stored dtype. A container the release stores as floats keeps its par
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 
 import torch
@@ -15,6 +17,7 @@ from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 
 from halo.checkpoint.reading import resolve_checkpoint_weights
 from halo.distributed.expert_parallel.families.roster import frozen_bank_families
+from halo.kernels.lowp.spec import QuantFormat
 from halo.model_loading.finalization import get_quant_method
 from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
 from halo.model_loading.lazy_safetensors.conversion_selection import family_key_mapping
@@ -24,6 +27,10 @@ from halo.models.moe.family_specs import FrozenExpertSlot, MoEFamilySpec, find_m
 
 logger = logging.getLogger(__name__)
 
+# ModelOpt's per-tensor quantization manifest beside the safetensors, and the activation format a group computed in its
+# weights' own format declares: NVFP4 (W4A4) or MXFP8 (W8A8).
+_QUANT_MANIFEST = "hf_quant_config.json"
+_ACTIVATION_FORMATS = {"nvfp4_e2m1": "nvfp4", "mxfp8_e4m3": "mxfp8"}
 _HEADER_FORMATS = {"U8": "nvfp4", "F8_E4M3": "mxfp8"}
 _FLOAT_HEADERS = frozenset({"BF16", "F16", "F32"})
 _SAFETENSORS_DTYPES = {"U8": torch.uint8, "F8_E4M3": torch.float8_e4m3fn, "F32": torch.float32}
@@ -56,21 +63,54 @@ def reject_frozen_expert_lora(config, expert_lora: ExpertLoraSpec | None) -> Non
     )
 
 
-def reject_packed_release_without_frozen_experts(config) -> None:
-    """Refuse, with ``frozen_quantized_experts`` off, a release whose experts only frozen banks hold: its family declares
-    frozen slots for the quantization its ``quantization_config`` names, and no transformers conversion for its model
-    types dequantizes them (Inkling-2-Mini's does, and loads as bf16)."""
+def _declares_packed_experts(config) -> bool:
+    """Whether ``config``'s family declares frozen slots for the quantization its ``quantization_config`` names."""
     spec = find_moe_family_spec_for_config(config)
     method = get_quant_method(getattr(config, "quantization_config", None))
-    if spec is None or method not in {slot.sidecars.quant_method for slot in spec.frozen_expert_slots}:
-        return
+    return spec is not None and method in {slot.sidecars.quant_method for slot in spec.frozen_expert_slots}
+
+
+def _dequantizes_experts_on_load(config) -> bool:
+    """Whether a transformers conversion for ``config``'s model types dequantizes its packed experts at load."""
     conversions = (
         entry
         for model_type in config_model_types(config)
         for entry in get_checkpoint_conversion_mapping(model_type) or ()
     )
-    if any(map(dequantizes_loop_experts, conversions)):
+    return any(map(dequantizes_loop_experts, conversions))
+
+
+def is_dequantized_packed_release(config) -> bool:
+    """Whether ``config`` (read before the load drops its ``quantization_config``) names a release whose experts its
+    family's frozen slots hold packed and ``from_pretrained`` dequantizes to bf16 (Inkling-2-Mini's)."""
+    return _declares_packed_experts(config) and _dequantizes_experts_on_load(config)
+
+
+def find_quantized_activation_tensors(model_path: str) -> dict[str, QuantFormat]:
+    """The release tensors whose ``hf_quant_config.json`` parameter group declares NVFP4 or MXFP8 activation
+    quantization (``required_activation_quantization.format``), each with that format; empty without the manifest."""
+    path = os.path.join(model_path, _QUANT_MANIFEST)
+    if not os.path.isfile(path):
+        return {}
+    with open(path) as handle:
+        manifest = json.load(handle)
+    return {
+        tensor: _ACTIVATION_FORMATS[declared]
+        for section in manifest.values()
+        if isinstance(section, dict)
+        for group in section.get("parameter_groups", ())
+        if (declared := (group.get("required_activation_quantization") or {}).get("format")) in _ACTIVATION_FORMATS
+        for tensor in group["tensors"]
+    }
+
+
+def reject_packed_release_without_frozen_experts(config) -> None:
+    """Refuse, with ``frozen_quantized_experts`` off, a release whose experts only frozen banks hold: its family declares
+    frozen slots for the quantization its ``quantization_config`` names, and no transformers conversion for its model
+    types dequantizes them (Inkling-2-Mini's does, and loads as bf16)."""
+    if not _declares_packed_experts(config) or _dequantizes_experts_on_load(config):
         return
+    method = get_quant_method(getattr(config, "quantization_config", None))
     raise ValueError(
         f"{config.model_type!r} declares quantization_config quant_method {method!r}: its routed experts are stored "
         f"packed, and no transformers conversion for this family dequantizes them, so a load without "

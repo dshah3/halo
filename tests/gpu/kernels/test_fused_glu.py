@@ -6,10 +6,12 @@ across two of them, shows.
 """
 
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import patch
 
 import torch
+from transformers.models.inkling2.modeling_inkling2 import Inkling2SoftcappedSwiGLU
 
 from halo.kernels import fused_glu
 from halo.kernels.fused_glu import (
@@ -27,7 +29,13 @@ from tests.common.rank_log import log
 DIM, ALPHA, LIMIT = 2880, 1.702, 7.0
 # Device memory the int64-offset case needs to hold its >2**31-element tensors.
 LARGE_NUMEL_MIN_GIB = 110
-STANDARD_PAIRS = ((GluCombine.silu(), silu_mul_eager), (GluCombine.gelu_tanh(), gelu_tanh_mul_eager))
+# Inkling 2's softcaps against upstream's own module.
+INKLING2_SWIGLU = Inkling2SoftcappedSwiGLU(SimpleNamespace(mlp_gate_softcap=4.0, mlp_up_softcap=25.0))
+STANDARD_PAIRS = (
+    (GluCombine.silu(), silu_mul_eager),
+    (GluCombine.gelu_tanh(), gelu_tanh_mul_eager),
+    (GluCombine.softcapped_silu(4.0, 25.0), INKLING2_SWIGLU),
+)
 STANDARD_DTYPE_TOLS = ((torch.float32, 1e-4), (torch.bfloat16, 5e-2))
 
 
@@ -99,6 +107,15 @@ def test_packed_clamped_glu_is_bit_identical_to_the_separate_halves(combine, dty
         separate_out.backward(grad)
         assert torch.equal(packed_out, separate_out)
         assert torch.equal(packed_in.grad, torch.cat([gate.grad, up.grad], dim=-1))
+
+
+def test_softcapped_silu_matches_inkling2():
+    """Inkling 2's combine against upstream's module, separate and packed, in fp32 and bf16."""
+    combine, eager_fn = STANDARD_PAIRS[-1]
+    for dtype, tol in STANDARD_DTYPE_TOLS:
+        test_standard_glu_matches_eager(combine, eager_fn, dtype, tol)
+    for dtype, tol in PACKED_DTYPE_TOLS:
+        test_fused_gate_up_layouts_match_eager(combine, eager_fn, dtype, tol, PACKED_WIDTHS[0])
 
 
 def test_packed_glu_keeps_leading_dims():

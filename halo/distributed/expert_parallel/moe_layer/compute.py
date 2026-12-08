@@ -12,12 +12,13 @@ from transformers.activations import ACT2FN
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
-from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM, grouped_mm_grads
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.models.gradient_checkpointing import keep_or_replay
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -297,8 +298,18 @@ class EPExpertComputeMixin:
     def _expert_proj(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
-        """Grouped-GEMM expert projection ``x @ W[weight_attr]``, plus the LoRA delta where it is adapted."""
-        out = self._expert_base_proj(x, weight_attr, offs, out_dtype)
+        """Grouped-GEMM expert projection ``x @ W[weight_attr]``, plus the LoRA delta where it is adapted. A frozen base
+        projection's output may be kept from the checkpoint's first pass for its recompute."""
+        if self._expert_base_frozen(weight_attr):
+            out = keep_or_replay(
+                self,
+                weight_attr,
+                x,
+                lambda: self._expert_base_proj(x, weight_attr, offs, out_dtype),
+                lambda grad: self._expert_base_input_grad(grad, weight_attr, offs, out_dtype),
+            )
+        else:
+            out = self._expert_base_proj(x, weight_attr, offs, out_dtype)
         if self._expert_adapters_enabled and weight_attr in self._expert_lora_attrs:
             # Adapters stay bf16 under lowp: block-scaling along rank r is unrepresentable (r < block size).
             lora_a = getattr(self, f"{weight_attr}_lora_A").to(out_dtype)
@@ -312,6 +323,19 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
         return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+
+    def _expert_base_frozen(self, weight_attr: str) -> bool:
+        """Whether the base projection takes no gradient and has an exact input gradient in
+        :meth:`_expert_base_input_grad`: a frozen bf16 weight, not fake- or natively quantized."""
+        lowp = self._lowp is not None and self._lowp.enabled
+        return not lowp and not getattr(self, weight_attr).requires_grad
+
+    def _expert_base_input_grad(
+        self, grad: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
+    ) -> torch.Tensor:
+        """The input gradient of :meth:`_expert_base_proj`, computed as its backward computes it."""
+        weight = getattr(self, weight_attr).to(out_dtype)
+        return grouped_mm_grads(None, weight, grad, offs.to(torch.int32), needs_a=True, needs_b=False)[0]
 
     def _grouped_mm(
         self,

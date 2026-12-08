@@ -384,6 +384,14 @@ keeps every scope until the loss is dropped, so a layer's receive buffers would 
 every later layer's backward. The recompute signal is the scope's pass counter, not grad
 mode, so replay works in both checkpoint modes.
 
+A scope can also keep frozen outputs (`keep_or_replay`): the first pass keeps the result of an op whose other
+operands are frozen, and the recompute returns it with the op's own input gradient as backward, so gradients stay
+bit-identical. The EP layer keeps each frozen expert projection's grouped-GEMM output this way (a bf16 or frozen-bank
+base weight, no low-precision compute; an expert LoRA delta still recomputes), which removes the recompute's two
+expert GEMMs: 67 ms of a 593 ms Inkling-2-Mini step at 1,024 tokens on one RTX PRO 6000. Only the
+[checkpoint graphs](../reference/configuration-reference.md#environment-variables) keep outputs, inside their memory
+budget: a call keeps `2 × routed rows × hidden` bf16 (75 MiB per Mini layer call at 1,024 tokens).
+
 EP still requires `use_reentrant=True`, and the trainer forces it outside pipeline parallelism, whose
 stages run non-reentrant ([PP + EP](pipeline-parallelism.md#pp--ep-moe)). Non-reentrant triggers its
 recompute lazily, when backward first needs a discarded tensor. Nothing imposes a common order across
