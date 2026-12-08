@@ -34,7 +34,7 @@ partner_tracks: []
 title: "Faster single-GPU LoRA training for Inkling 2 Mini"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Single-GPU Inkling 2 Mini LoRA SFT on RTX Blackwell with packed expert kernels, CUDA graph replay, and fused attention and loss."
+description: "Inkling 2 Mini LoRA SFT on one RTX PRO 6000 (SM120). Halo runs the frozen experts through a device-scheduled Triton grouped GEMM, keeps the release's NVFP4 and MXFP8 banks packed, and runs the expert forward as W4A4 or W8A8 and the expert input gradient on FP8 tensor cores where the release declares quantized activations. Checkpointed layer calls replay as CUDA graphs, keep their frozen expert outputs and skip the recompute where measured memory allows. Triton kernels replace the relative-position attention from 2,048 tokens per row, the loop glue and the short convolution; the softcapped head uses Liger's fused linear cross-entropy, each LoRA linear is one autograd node, and bf16 AdamW uses one multi-tensor launch on SM120."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -158,7 +158,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+limitations: "Targets single-GPU LoRA training of Inkling 2 Mini on RTX Blackwell; the SM120 kernels fall back to upstream paths elsewhere, and multi-GPU layouts were not measured. Low-precision expert compute runs only where the release declares quantized activations. The 200-step loss check against the base passed at 1024x1 and 8192x1 and was not run at the other points."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
