@@ -202,7 +202,7 @@ builds_on:           # anyone else's published work you reused. You only get cre
   - "FlashAttention-2 (Dao, 2023, https://arxiv.org/abs/2307.08691): the tiling and online softmax of the relative-attention kernel"
   - "Four Over Six (Cook et al., 2025, https://arxiv.org/abs/2512.02010): the 4-or-6 block scale selection of the NVFP4 expert forward"
   - "Liger Kernel (https://github.com/linkedin/Liger-Kernel): the fused linear cross-entropy the loss head runs through"
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/devinshah16/opt-inkling2-mini-rtx-6000"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and

@@ -1,6 +1,6 @@
 # Faster Inkling 2 Mini LoRA training on one RTX PRO 6000
 
-- Team lead: @dshah3
+- Team lead: @dshah3 · [Writeup](https://huggingface.co/spaces/devinshah16/opt-inkling2-mini-rtx-6000)
 - Track: `opt-inkling` · Category: `sft-step-time` · Public fork branch: `competition`
 - Model: `thinkingmachines/Inkling-2-Mini` · Reference row: `inkling2-mini-sft-lora-1gpu`
 
